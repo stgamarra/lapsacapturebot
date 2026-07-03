@@ -3,7 +3,6 @@ import re
 import uuid
 import asyncio
 import subprocess
-import json
 from datetime import datetime
 from dotenv import load_dotenv
 from telegram import Update, InputMediaPhoto, InputMediaVideo, InlineKeyboardButton, InlineKeyboardMarkup
@@ -68,7 +67,10 @@ IMAGE_EXTS = {'.jpg', '.jpeg', '.png', '.webp'}
 VIDEO_EXTS = {'.mp4', '.mov', '.webm', '.mkv'}
 ALBUM_MAX = 10
 
-NON_RETRYABLE_KEYWORDS = ['login', 'private', 'not available', '404', 'restricted', 'unavailable']
+NON_RETRYABLE_KEYWORDS = [
+    'login', 'private', 'not available', '404', 'restricted', 'unavailable',
+    'cookies', 'logged-in', 'empty media', 'ip address is blocked', 'blocked from accessing',
+]
 
 
 # ==========================================
@@ -101,30 +103,63 @@ def is_retryable_error(error_msg):
     return not any(keyword in err for keyword in NON_RETRYABLE_KEYWORDS)
 
 
+def format_download_error(error, url):
+    """Return (message, reply_markup) for a download failure."""
+    err = str(error).lower()
+
+    if any(k in err for k in ('login', 'private', 'cookies', 'logged-in', 'empty media')):
+        return (
+            "🔒 This content requires login.\n\n"
+            "Stories, private accounts, and many Instagram/TikTok posts need a "
+            "cookies.txt session file on the server.",
+            None,
+        )
+
+    if any(k in err for k in ('ip address is blocked', 'blocked from accessing')):
+        return (
+            "🚫 Platform blocked this server's IP.\n\n"
+            "Instagram/TikTok often block cloud hosts. Upload a fresh "
+            "cookies.txt (Netscape format) next to the bot and redeploy.",
+            None,
+        )
+
+    if any(k in err for k in ('not available', '404', 'unavailable', 'restricted')):
+        return ("❌ Content unavailable (deleted or region-locked).", None)
+
+    if 'rate' in err:
+        return ("⏳ Rate limited by the platform. Try again in a bit.", make_retry_keyboard(url))
+
+    # Network/timeout/unknown — retry might work
+    return (f"❌ Couldn't download: {str(error)[:150]}", make_retry_keyboard(url))
+
+
 def get_video_info(path):
-    """Extract width, height, and duration from a video file using ffprobe."""
+    """Extract width, height, and duration from a video file using ffmpeg."""
     try:
+        # imageio-ffmpeg ships only ffmpeg (not ffprobe), and a naive
+        # path.replace('ffmpeg', 'ffprobe') also corrupts 'imageio_ffmpeg'.
         ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-        ffprobe_exe = ffmpeg_exe.replace('ffmpeg', 'ffprobe')
-        
         result = subprocess.run(
-            [ffprobe_exe, '-v', 'quiet', '-print_format', 'json',
-             '-show_streams', '-show_format', path],
-            capture_output=True, text=True, timeout=10
+            [ffmpeg_exe, '-i', path],
+            capture_output=True, text=True, timeout=10,
         )
-        data = json.loads(result.stdout)
-        
-        video_stream = next(
-            (s for s in data.get('streams', []) if s.get('codec_type') == 'video'),
-            None
-        )
-        if not video_stream:
+        # ffmpeg writes probe info to stderr and exits non-zero without an output file
+        stderr = result.stderr or ''
+
+        duration = 0
+        dur_match = re.search(r'Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)', stderr)
+        if dur_match:
+            hours, minutes, seconds = dur_match.groups()
+            duration = int(float(hours) * 3600 + float(minutes) * 60 + float(seconds))
+
+        dim_match = re.search(r'Video:.*?(\d{2,5})x(\d{2,5})', stderr)
+        if not dim_match:
             return None
-        
+
         return {
-            'width': int(video_stream.get('width', 0)),
-            'height': int(video_stream.get('height', 0)),
-            'duration': int(float(data.get('format', {}).get('duration', 0))),
+            'width': int(dim_match.group(1)),
+            'height': int(dim_match.group(2)),
+            'duration': duration,
         }
     except Exception:
         return None
@@ -215,11 +250,39 @@ async def send_as_album_from_query(query, files):
 # ==========================================
 # DOWNLOAD
 # ==========================================
+class _YtdlpErrorLogger:
+    """Collect yt-dlp errors while keep quiet=True for normal output."""
+
+    def __init__(self):
+        self.errors = []
+
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        pass
+
+    def error(self, msg):
+        self.errors.append(str(msg))
+
+
 def download_media(url, session_id):
     output_template = os.path.join(DOWNLOAD_DIR, f"{session_id}_%(playlist_index)s.%(ext)s")
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    logger = _YtdlpErrorLogger()
 
     ydl_opts = {
-        'format': 'best[filesize<50M]/best',
+        # Prefer progressive mp4 under Telegram's 50MB limit; merge A/V when needed.
+        'format': (
+            'best[ext=mp4][filesize<50M]/'
+            'best[ext=mp4]/'
+            'best[filesize<50M]/'
+            'bestvideo*+bestaudio/best'
+        ),
+        'merge_output_format': 'mp4',
         'outtmpl': output_template,
         'quiet': True,
         'no_warnings': True,
@@ -228,13 +291,23 @@ def download_media(url, session_id):
         'ignoreerrors': True,
         # Don't try to merge music tracks into images — we only want the raw media
         'postprocessors': [],
+        # Required on hosts without system ffmpeg (e.g. Render) when formats need merge/remux
+        'ffmpeg_location': ffmpeg_exe,
+        'logger': logger,
+        'http_headers': {
+            'User-Agent': (
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                'AppleWebKit/537.36 (KHTML, like Gecko) '
+                'Chrome/120.0.0.0 Safari/537.36'
+            ),
+        },
     }
 
     if os.path.exists('cookies.txt'):
         ydl_opts['cookiefile'] = 'cookies.txt'
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.extract_info(url, download=True)
+        info = ydl.extract_info(url, download=True)
 
     files = []
     for f in os.listdir(DOWNLOAD_DIR):
@@ -242,11 +315,21 @@ def download_media(url, session_id):
             path = os.path.join(DOWNLOAD_DIR, f)
             if classify_file(path) in ('image', 'video'):
                 files.append(path)
+
+    # ignoreerrors swallows extractor failures as None/empty — surface a real error
+    if not files:
+        err_msg = 'No media could be downloaded from this link.'
+        if logger.errors:
+            err_msg = logger.errors[-1]
+        elif isinstance(info, dict):
+            err_msg = info.get('errmsg') or info.get('error') or err_msg
+        raise yt_dlp.utils.DownloadError(err_msg)
+
     return sorted(files)
 
 
 async def download_with_retry(url, session_id, max_retries=1):
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     last_error = None
     for attempt in range(max_retries + 1):
         try:
@@ -398,27 +481,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await status_msg.delete()
 
     except yt_dlp.utils.DownloadError as e:
-        err = str(e).lower()
-        if 'login' in err or 'private' in err or 'rate' in err or 'restricted' in err or 'cookies' in err:
-            await status_msg.edit_text(
-                "🔒 This content requires login.\n\n"
-                "Stories and private accounts need authentication."
-            )
-            # No retry — login won't fix itself
-        elif 'not available' in err or '404' in err or 'unavailable' in err:
-            await status_msg.edit_text("❌ Content unavailable (deleted or region-locked).")
-            # No retry — content is gone
-        else:
-            # Network/timeout — retry might work!
-            await status_msg.edit_text(
-                f"❌ Couldn't download: {str(e)[:150]}",
-                reply_markup=make_retry_keyboard(url)
-            )
+        message, markup = format_download_error(e, url)
+        await status_msg.edit_text(message, reply_markup=markup)
 
     except Exception as e:
         await status_msg.edit_text(
             f"❌ Unexpected error: {str(e)[:150]}",
-            reply_markup=make_retry_keyboard(url)
+            reply_markup=make_retry_keyboard(url),
         )
 
     finally:
@@ -464,21 +533,16 @@ async def handle_retry(update: Update, context: ContextTypes.DEFAULT_TYPE):
         RETRY_STORE.pop(retry_id, None)
     
     except yt_dlp.utils.DownloadError as e:
-        err = str(e).lower()
-        if 'login' in err or 'private' in err:
-            await query.edit_message_text("🔒 This content requires login.")
-        elif 'not available' in err or '404' in err:
-            await query.edit_message_text("❌ Content unavailable.")
-        else:
-            await query.edit_message_text(
-                f"❌ Still failing: {str(e)[:150]}",
-                reply_markup=make_retry_keyboard(url)
-            )
-    
+        message, markup = format_download_error(e, url)
+        # Prefix so retries are distinguishable from the first failure
+        if message.startswith("❌ Couldn't download:"):
+            message = message.replace("❌ Couldn't download:", "❌ Still failing:", 1)
+        await query.edit_message_text(message, reply_markup=markup)
+
     except Exception as e:
         await query.edit_message_text(
             f"❌ Error: {str(e)[:150]}",
-            reply_markup=make_retry_keyboard(url)
+            reply_markup=make_retry_keyboard(url),
         )
     
     finally:

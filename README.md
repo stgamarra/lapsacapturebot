@@ -133,6 +133,7 @@ lapsacapturebot/
 - **Private accounts** — Content from private profiles requires authentication and is not currently supported.
 - **YouTube** — Requires cookies from a logged-in session due to bot detection on cloud IPs.
 - **Stories** — Instagram and TikTok stories require authentication to access.
+- **Cloud IP blocks** — Instagram and TikTok often block datacenter IPs (e.g. Render). If public posts start failing with login/empty-response errors, upload a `cookies.txt` (Netscape format, logged-in browser session) next to `bot.py` and redeploy. Never commit cookies to git.
 
 ---
 
