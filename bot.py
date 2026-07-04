@@ -3,6 +3,7 @@ import re
 import uuid
 import asyncio
 import subprocess
+import urllib.request
 from datetime import datetime
 from dotenv import load_dotenv
 from telegram import Update, InputMediaPhoto, InputMediaVideo, InlineKeyboardButton, InlineKeyboardMarkup
@@ -263,10 +264,97 @@ class _YtdlpErrorLogger:
         pass
 
     def warning(self, msg):
+        # Instagram photo posts warn "no video" — not a hard failure
+        if 'no video in this post' in str(msg).lower():
+            return
         pass
 
     def error(self, msg):
         self.errors.append(str(msg))
+
+
+HTTP_HEADERS = {
+    'User-Agent': (
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+        'AppleWebKit/537.36 (KHTML, like Gecko) '
+        'Chrome/120.0.0.0 Safari/537.36'
+    ),
+    'Referer': 'https://www.instagram.com/',
+}
+
+
+def _entries_from_info(info):
+    """Yield single-item info dicts from a flat result or playlist."""
+    if not info:
+        return []
+    entries = info.get('entries')
+    if entries is not None:
+        return [entry for entry in entries if entry]
+    return [info]
+
+
+def _best_image_url(entry):
+    """Pick the best image URL from yt-dlp thumbnails (used for IG photo posts)."""
+    best_url = entry.get('thumbnail')
+    best_score = -1
+    for thumb in entry.get('thumbnails') or []:
+        url = thumb.get('url')
+        if not url:
+            continue
+        score = (thumb.get('width') or 0) * (thumb.get('height') or 0)
+        if score >= best_score:
+            best_score = score
+            best_url = url
+    return best_url
+
+
+def _download_image_url(image_url, path):
+    """Download an image URL to path; adjust extension from Content-Type when needed."""
+    req = urllib.request.Request(image_url, headers=HTTP_HEADERS)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = resp.read()
+        content_type = (resp.headers.get('Content-Type') or '').split(';')[0].strip().lower()
+
+    ext = {
+        'image/jpeg': '.jpg',
+        'image/jpg': '.jpg',
+        'image/png': '.png',
+        'image/webp': '.webp',
+    }.get(content_type, os.path.splitext(path)[1] or '.jpg')
+
+    if not path.endswith(ext):
+        path = os.path.splitext(path)[0] + ext
+
+    with open(path, 'wb') as f:
+        f.write(data)
+    return path
+
+
+def _download_photo_entries(info, session_id):
+    """
+    yt-dlp's Instagram extractor only fills video formats; photo posts put images
+    in thumbnails and raise 'There is no video in this post'. Download those images.
+    """
+    saved = []
+    for idx, entry in enumerate(_entries_from_info(info), start=1):
+        # Entries with real formats were handled by yt-dlp's downloader
+        if entry.get('formats'):
+            continue
+        image_url = _best_image_url(entry)
+        if not image_url:
+            continue
+
+        path = os.path.join(DOWNLOAD_DIR, f"{session_id}_img{idx}.jpg")
+        try:
+            path = _download_image_url(image_url, path)
+            if classify_file(path) == 'image' and os.path.getsize(path) > 0:
+                saved.append(path)
+            elif os.path.exists(path):
+                os.remove(path)
+        except Exception:
+            if os.path.exists(path):
+                os.remove(path)
+    return saved
 
 
 def download_media(url, session_id):
@@ -289,31 +377,42 @@ def download_media(url, session_id):
         'socket_timeout': 30,
         # Don't abort carousels if one item fails (e.g. music-backed slide)
         'ignoreerrors': True,
+        # Instagram photo posts have thumbnails but no video formats
+        'ignore_no_formats_error': True,
         # Don't try to merge music tracks into images — we only want the raw media
         'postprocessors': [],
         # Required on hosts without system ffmpeg (e.g. Render) when formats need merge/remux
         'ffmpeg_location': ffmpeg_exe,
         'logger': logger,
-        'http_headers': {
-            'User-Agent': (
-                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
-                'AppleWebKit/537.36 (KHTML, like Gecko) '
-                'Chrome/120.0.0.0 Safari/537.36'
-            ),
-        },
+        'http_headers': HTTP_HEADERS,
     }
 
     if os.path.exists('cookies.txt'):
         ydl_opts['cookiefile'] = 'cookies.txt'
 
+    # Metadata first: photo-only Instagram posts have thumbnails but no video formats,
+    # and download=True would still abort with "No video formats found!".
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+        info = ydl.extract_info(url, download=False)
+        entries = _entries_from_info(info)
+        if any(entry.get('formats') for entry in entries):
+            try:
+                ydl.extract_info(url, download=True)
+            except yt_dlp.utils.DownloadError:
+                # ignoreerrors / partial carousels may still leave files on disk
+                pass
 
     files = []
     for f in os.listdir(DOWNLOAD_DIR):
         if f.startswith(session_id):
             path = os.path.join(DOWNLOAD_DIR, f)
             if classify_file(path) in ('image', 'video'):
+                files.append(path)
+
+    # Photo-only posts (esp. Instagram): pull images from thumbnail metadata
+    if info:
+        for path in _download_photo_entries(info, session_id):
+            if path not in files:
                 files.append(path)
 
     # ignoreerrors swallows extractor failures as None/empty — surface a real error
