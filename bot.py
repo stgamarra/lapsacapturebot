@@ -4,6 +4,8 @@ import uuid
 import asyncio
 import subprocess
 import urllib.request
+import urllib.error
+import urllib.parse
 from datetime import datetime
 from dotenv import load_dotenv
 from telegram import Update, InputMediaPhoto, InputMediaVideo, InlineKeyboardButton, InlineKeyboardMarkup
@@ -17,9 +19,12 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 # ==========================================
 # VERSION & CHANGELOG
 # ==========================================
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 
 CHANGELOG = {
+    "1.5.0": [
+        "🔗 Added support for Instagram share links (instagram.com/share/...)",
+    ],
     "1.4.0": [
         "📐 Reels now always download in 9:16 portrait (no more square crops)",
         "🎵 Fixed photo carousels with background music failing to send",
@@ -97,6 +102,47 @@ def is_profile_url(url):
         # Content paths: /p/, /reel/, /tv/, /stories/ — anything else is a profile
         return not any(segment in url for segment in ["/p/", "/reel/", "/tv/", "/stories/"])
     return False
+
+
+def is_instagram_share_url(url):
+    """Instagram share links (/share/<id>, /share/reel/<id>, /share/p/<id>) redirect to the real post."""
+    return "instagram.com/share/" in url
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def resolve_instagram_share_url(url, max_hops=3):
+    """Follow an Instagram share link's redirects to the real /p/ or /reel/ URL.
+
+    Instagram only sends the redirect to simple user agents (a full browser UA gets a
+    200 HTML page instead), so we use a minimal UA and read the Location header ourselves.
+    Returns the original URL if it can't be resolved.
+    """
+    opener = urllib.request.build_opener(_NoRedirect)
+    current = url
+    for _ in range(max_hops):
+        req = urllib.request.Request(current, method="HEAD", headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            opener.open(req, timeout=10)
+            break  # 2xx — no redirect to follow
+        except urllib.error.HTTPError as e:
+            location = e.headers.get("Location")
+            if e.code not in (301, 302, 303, 307, 308) or not location:
+                break
+            current = urllib.parse.urljoin(current, location)
+            if not is_instagram_share_url(current):
+                break
+        except Exception:
+            break
+
+    if is_instagram_share_url(current):
+        return url  # couldn't resolve — let yt-dlp have a go with the original
+    # Drop tracking query params (e.g. ?evlk=...)
+    parts = urllib.parse.urlsplit(current)
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
 
 
 def is_retryable_error(error_msg):
@@ -556,6 +602,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Silently ignore YouTube links (will revisit with a better approach)
     if is_youtube(url):
         return
+
+    # Resolve Instagram share links (/share/...) to the real post/reel URL
+    if is_instagram_share_url(url):
+        url = await asyncio.to_thread(resolve_instagram_share_url, url)
 
     # Silently ignore profile/account pages — no media to download
     if is_profile_url(url):
